@@ -222,7 +222,7 @@ def parse():
                    help='decoder width = dec_scale x number of synergetic drugs (must be > 0)')
 
     p.add_argument('--alpha', type=float, default=1.0,
-                   help='single-drug auxiliary loss weight (chosen by single-variable scan: 0.5->1.0, CV_cell R2 +0.040)')
+                   help='single-drug auxiliary loss weight (chosen by single-variable scan: 0.5->1.0, CV_cell_line R2 +0.040)')
 
 
     p.add_argument('--maxiters', type=int, default=3000, help='max iterations')

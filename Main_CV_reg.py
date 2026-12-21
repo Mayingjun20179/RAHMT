@@ -58,7 +58,7 @@ class Experiments(object):
         rmse, r2, pearson = regression_metric_gpu(target, prediction)
         return [rmse.item(), r2.item(), pearson.item()]
 
-    def CV_triplet_1(self, args):
+    def CV_triplet(self, args):
         args.model_name = self.model
         self.chunk_size = getattr(args, 'chunk', None)
         k_folds = 5
@@ -73,17 +73,12 @@ class Experiments(object):
 
         group_num = int(group_ids.max().item()) + 1
         if group_num < k_folds:
-            raise ValueError(f'CV_triplet_1 requires at least {k_folds} drug pair-cell groups, got {group_num}.')
+            raise ValueError(f'CV_triplet requires at least {k_folds} drug pair-cell groups, got {group_num}.')
 
         group_perm = torch.randperm(group_num, device=args.device)
         fold_size = group_num // k_folds
         result_all = []
         single_result_all = []
-        pre_tru_score = pd.DataFrame(columns=['pre_label', 'tru_label', 'CV_label'])
-
-        scale_all = pd.DataFrame(columns=['fold', 'drug_scale', 'cell_scale',
-                                          's_drug', 's_cell'])
-
         for k in range(k_folds):
             if k != k_folds - 1:
                 fold_groups = group_perm[k * fold_size:(k + 1) * fold_size]
@@ -93,16 +88,8 @@ class Experiments(object):
             test_mask = torch.isin(group_ids, fold_groups)
             test_index = tuple(index[test_mask] for index in positive_indices)
 
-            model, drug_set, cline_set, synergy_graph = model_train(args, self.GHW_data, args.alpha, test_index, 'CV_triplet_1')
+            model, drug_set, cline_set, synergy_graph = model_train(args, self.GHW_data, args.alpha, test_index, 'CV_triplet')
 
-            _sc = model.bio_scale.detach().float().cpu().view(-1)
-            scale_all = pd.concat([scale_all, pd.DataFrame({
-                'fold': [k + 1],
-                'drug_scale': [float(_sc[0])],
-                'cell_scale': [float(_sc[1])],
-                's_drug': [float(torch.sigmoid(_sc[0]))],
-                's_cell': [float(torch.sigmoid(_sc[1]))],
-            })], ignore_index=True)
 
             test_label = self.GHW_data.synergy_tensor[test_index]
             test_indices = torch.stack(test_index, dim=1)
@@ -121,11 +108,6 @@ class Experiments(object):
             result_mean = np.array(result_all).mean(axis=0)
 
 
-            pre_tru_score = pd.concat([pre_tru_score, pd.DataFrame({
-                'pre_label': pre_score.detach().cpu().numpy(),
-                'tru_label': test_label.detach().cpu().numpy(),
-                'CV_label': np.full(test_label.shape[0], k + 1, dtype=int),
-            })], ignore_index=True)
 
 
             del model, drug_set, cline_set, synergy_graph, pre_score
@@ -135,9 +117,9 @@ class Experiments(object):
 
         single_result_mean = np.nanmean(np.array(single_result_all), axis=0)
         result_CV = pd.DataFrame([np.concatenate([result_mean, single_result_mean])], columns=['rmse', 'r2', 'r', 'single_rmse', 'single_r2', 'single_r'])
-        return result_CV, pre_tru_score, scale_all
+        return result_CV
 
-    def CV_cell(self, args):
+    def CV_cell_line(self, args):
         args.model_name = self.model
         self.chunk_size = getattr(args, 'chunk', None)
 
@@ -154,11 +136,6 @@ class Experiments(object):
 
         result_all = []
         single_result_all = []
-        pre_tru_score = pd.DataFrame(columns=['pre_label', 'tru_label', 'CV_label'])
-
-        scale_all = pd.DataFrame(columns=['fold', 'drug_scale', 'cell_scale',
-                                          's_drug', 's_cell'])
-
         for k in range(k_folds):
             if k != k_folds - 1:
 
@@ -171,16 +148,8 @@ class Experiments(object):
 
 
             model, drug_set, cline_set, synergy_graph = model_train(args, self.GHW_data, args.alpha,
-                                                                    test_index, 'CV_cell')
+                                                                    test_index, 'CV_cell_line')
 
-            _sc = model.bio_scale.detach().float().cpu().view(-1)
-            scale_all = pd.concat([scale_all, pd.DataFrame({
-                'fold': [k + 1],
-                'drug_scale': [float(_sc[0])],
-                'cell_scale': [float(_sc[1])],
-                's_drug': [float(torch.sigmoid(_sc[0]))],
-                's_cell': [float(torch.sigmoid(_sc[1]))],
-            })], ignore_index=True)
             test_label = self.GHW_data.synergy_tensor[test_index]
             test_indices = torch.stack(test_index, dim=1)
             test_indices[:, 2] = test_indices[:, 2] + self.n_d
@@ -200,11 +169,6 @@ class Experiments(object):
             result_mean = np.array(result_all).mean(axis=0)
 
 
-            pre_tru_score = pd.concat([pre_tru_score, pd.DataFrame({
-                'pre_label': pre_score.detach().cpu().numpy(),
-                'tru_label': test_label.detach().cpu().numpy(),
-                'CV_label': np.full(test_label.shape[0], k + 1, dtype=int),
-            })], ignore_index=True)
 
 
             del model, drug_set, cline_set, synergy_graph, pre_score
@@ -214,7 +178,7 @@ class Experiments(object):
 
         single_result_mean = np.nanmean(np.array(single_result_all), axis=0)
         result_CV = pd.DataFrame([np.concatenate([result_mean, single_result_mean])], columns=['rmse', 'r2', 'r', 'single_rmse', 'single_r2', 'single_r'])
-        return result_CV, pre_tru_score, scale_all
+        return result_CV
 
     def CV_drug_combination(self, args):
         args.model_name = self.model
@@ -238,11 +202,6 @@ class Experiments(object):
         pair_id[pair_positions[1], pair_positions[0]] = pair_id[pair_positions]
         result_all = []
         single_result_all = []
-        pre_tru_score = pd.DataFrame(columns=['pre_label', 'tru_label', 'CV_label'])
-
-        scale_all = pd.DataFrame(columns=['fold', 'drug_scale', 'cell_scale',
-                                          's_drug', 's_cell'])
-
         for k in range(k_folds):
             if k != k_folds - 1:
                 fold_ids = pair_perm[k * fold_size:(k + 1) * fold_size]
@@ -256,14 +215,6 @@ class Experiments(object):
 
             model, drug_set, cline_set, synergy_graph = model_train(args, self.GHW_data, args.alpha, test_index, 'CV_drug_combination')
 
-            _sc = model.bio_scale.detach().float().cpu().view(-1)
-            scale_all = pd.concat([scale_all, pd.DataFrame({
-                'fold': [k + 1],
-                'drug_scale': [float(_sc[0])],
-                'cell_scale': [float(_sc[1])],
-                's_drug': [float(torch.sigmoid(_sc[0]))],
-                's_cell': [float(torch.sigmoid(_sc[1]))],
-            })], ignore_index=True)
 
             test_label = self.GHW_data.synergy_tensor[test_index]
             test_indices = torch.stack(test_index, dim=1)
@@ -285,11 +236,6 @@ class Experiments(object):
             result_mean = np.array(result_all).mean(axis=0)
 
 
-            pre_tru_score = pd.concat([pre_tru_score, pd.DataFrame({
-                'pre_label': pre_score.detach().cpu().numpy(),
-                'tru_label': test_label.detach().cpu().numpy(),
-                'CV_label': np.full(test_label.shape[0], k + 1, dtype=int),
-            })], ignore_index=True)
 
 
             del model, drug_set, cline_set, synergy_graph, pre_score
@@ -299,7 +245,7 @@ class Experiments(object):
 
         single_result_mean = np.nanmean(np.array(single_result_all), axis=0)
         result_CV = pd.DataFrame([np.concatenate([result_mean, single_result_mean])], columns=['rmse', 'r2', 'r', 'single_rmse', 'single_r2', 'single_r'])
-        return result_CV, pre_tru_score, scale_all
+        return result_CV
 
 
 def load_or_build_ghw(root_d):
@@ -333,8 +279,8 @@ if __name__ == '__main__':
     root = './DATA'
     data_set_names = ['ONEIL', 'ALMANAC']
     CV_LIST = [
-        'CV_cell',
-        'CV_triplet_1',
+        'CV_cell_line',
+        'CV_triplet',
         'CV_drug_combination']
 
     print(f'[Model] factor_dim={args.factor_dim}  '
@@ -362,27 +308,12 @@ if __name__ == '__main__':
         for cv in todo:
             set_seed_all(seed)
             experiment = Experiments(GHW_data, model_name=model_name)
-            result_CV, pre_tru_score, scale_all = getattr(experiment, cv)(args)
+            result_CV = getattr(experiment, cv)(args)
             save_path = os.path.join(save_dir, f'result_{cv}')
-            if not os.path.exists(save_path):
-                os.makedirs(save_path)
+            os.makedirs(save_path, exist_ok=True)
             result_CV.to_csv(os.path.join(save_path, data_set_name + '.txt'),
                              sep='\t', index=False)
-            print(result_CV)
-
-            pred_path = os.path.join(save_dir, f'pre_tru_{cv}')
-            os.makedirs(pred_path, exist_ok=True)
-            pre_tru_score.to_csv(os.path.join(pred_path, data_set_name + '.txt'),
-                                 sep='\t', index=False)
-            print(f'  [Predictions] saved {pred_path}/{data_set_name}.txt '
-                  f'({len(pre_tru_score):,} rows)', flush=True)
-
-            scale_path = os.path.join(save_dir, f'bio_scale_{cv}')
-            os.makedirs(scale_path, exist_ok=True)
-            scale_all.to_csv(os.path.join(scale_path, data_set_name + '.txt'),
-                             sep='\t', index=False)
-            print(f'  [Fusion weights] saved {scale_path}/{data_set_name}.txt')
-            print(scale_all.to_string(index=False), flush=True)
+            print(result_CV, flush=True)
             del experiment
             gc.collect()
             torch.cuda.empty_cache()

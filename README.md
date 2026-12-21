@@ -1,204 +1,223 @@
-# RAHMT-4-1：基础模型（只有两个宽度超参数）
+# RAHMT: Response-Anchored Hypergraph Network for Anticancer Drug Synergy Prediction
 
-本目录只包含**一个固定配置的基础模型**：没有消融开关、没有变体表、没有维度扫描代码。
+RAHMT is a multi-task deep learning framework for predicting the Bliss synergy score of
+anticancer drug combinations. It combines a **single-drug response prior** (a learned
+anchor on the response of each constituent drug in each cell line) with two complementary
+graph views of the data: a **heterogeneous molecular graph** built from BRICS fragments
+and pharmacophore annotations of each drug, and a **synergy hypergraph** whose
+drug-drug-cell hyperedges are constructed from the observed synergy labels of the training
+fold. The synergy score and the single-drug response index (RI) are learned jointly, so the
+model can extrapolate to unseen cell lines and unseen drug combinations where synergy
+labels are scarce.
 
-- 消融实验见 `../RAHMT-4-1-消融/`
-- 维度扫描存档见 `../RAHMT-4-1-维度分析/`
+![RAHMT overview](RAHMT_Overview.png)
 
-## 1. 超参数与配置一览
+*Overview of RAHMT. Two branches encode drug and cell-line factors: a heterogeneous
+molecular graph / expression branch and a synergy-hypergraph branch. The two views are
+combined by learnable per-modality gates. A pair decoder produces the synergy score from
+the two drug factors, the cell-line factor and the predicted single-drug responses; a
+shared single-drug head predicts RI and supplies the response anchor.*
 
-**模型只有两个宽度超参数**：`factor_dim`（F）与 `dec_dim`；其余宽度全部由它们派生。
-
-| 项 | 取值 | 落点 |
-|---|---|---|
-| 因子维度 **`factor_dim`** | **100** | `utils.py` 的 `--factor_dim`；生物分支输出、超图分支输出、融合宽度、解码器输入 `3F+2`、单药头输入 `2F` 全部由它派生 |
-| 解码器宽度 **`dec_dim`** | **512** | `utils.py` 的 `--dec_dim`；第一层 = `dec_dim`，**第二层固定为 `dec_dim // 2` = 256** |
-| 单药头输入 | **2F**（`feat_dim=2`，写死） | `RAHMT.py` 的 `SingleDrugHead` |
-| 解码器 | **对称**（`SymmetricPairDecoder`，交换 A/B 结果不变） | `RAHMT.py` |
-| 生物分支 / 超图分支 / 单药任务 / 单药条件输入 | **全部开启** | `RAHMT.py` |
-| 融合方式 | `(1-s)·hyper + s·bio`，`s = --bio_residual_scale = 0.5` | `RAHMT.forward` |
-| 超图卷积层数 `nlayer` | 2 | `utils.py` 默认 |
-| 单药损失权重 `alpha` | 0.5（`alpha` 只乘单药项） | `utils.py` 的 `--alpha` |
-| 优化器 | Adam，`lr=1e-3`，`weight_decay=1e-4` | `utils.py` 默认 |
-| 训练轮数 | `maxiters=2000` | `utils.py` 默认 |
-| 模型选择 / 早停 | **验证集 Pearson r**，`patience=300` | `utils.py` + `Model_Train_Set.py` |
-| 随机种子 | 0 | `Main_CV.py` |
-
-**总参数 = 623,098**（`n_drug=283`、`n_cell=152`、`dim_drug=75`、`dim_cline=1000`）。
-比合并前（598,222）多 24,876，来源是超图节点嵌入与第一层卷积的输入宽度由 64 提升到 `factor_dim=100`。
-
-## 2. 结构
+## Repository layout
 
 ```
-分支 A（生物特征）  分子图 GCN（75 -> 128 -> 100）+ 细胞系 MLP（1000 -> 128 -> 100）──┐
-                                                                                    ├─ 固定权重融合
-分支 B（超图结构）  可学习节点嵌入(64) + HypergraphConv(2 层) -> 100 ────────────────┘
-                                                                                    │
-                                    ┌───────────────────────────────────────────────┘
-                                    ↓
-            对称解码器 [A+B, |A-B|, cell, ŝ_A±ŝ_B] -> 302 -> 512 -> 256 -> 1   → 协同分数
-                                    ↓
-                      单药敏感性头 [药物因子, 细胞系因子] -> 200 -> 128 -> 64 -> 1  → RI（辅助）
-
-loss = SmoothL1(协同预测, 标签) + alpha · SmoothL1(单药 RI)
+RAHMT/
+├── RAHMT_Overview.png          framework overview figure
+├── Main_CV_reg.py              regression training over the three CV protocols
+├── Main_CV_classify.py         classification variant (Bliss > 10)
+├── Model_Train_Set.py          per-fold training: chunked accumulation, early stopping
+├── Model_Train_Set_classify.py classification training
+├── RAHMT.py                    model: HeteroDrugEncoder, CellEncoder, HyperEncoder,
+│                               ConcatDecoder, SingleDrugHead
+├── utils.py                    fold splits, metrics, chunking, argument parser
+├── utils_classify.py           classification metrics and argument parser
+└── DATA/
+    ├── Get_data.py             dataset construction (tensors, masks, hypergraph inputs)
+    ├── Get_data_classify.py    binarised labels (Bliss > 10)
+    ├── drug_util.py            molecular heterogeneous graph (atoms, BRICS pharmacophore
+    │                           fragments, bonds, reactions)
+    ├── similarity.py           Gaussian kernel similarity
+    ├── ONEIL/                  synergy_information.csv, cell_expression.csv, drug_information.csv
+    ├── ALMANAC/                synergy_information.csv, cell_expression.csv, drug_information.csv
+    ├── single_drug_response_DrugComb.csv     drug, cell_line, RI
+    ├── single_drug_information_DrugComb.csv  drug, smiles
+    └── cell_expression_DrugComb.csv          cell_line, genes
 ```
 
-- 超图 = 「药物-药物-细胞系」三元超边，**只用训练折里协同标签 ≥ 10 的样本**构造
-- 单药条件 `ŝ` 用的是**预测值**，因此不构成标签泄漏（CV_cell 里测试细胞系的单药标签本来就是屏蔽的）
+## Environment
 
-## 3. 三套交叉验证（全跑）
+Tested with Python 3.9, PyTorch 2.2.1 (CUDA 11.8) on a single GPU.
 
-| CV | 留出的是什么 | 说明 |
-|---|---|---|
-| `CV_cell` | 细胞系 | 测试细胞系的全部协同样本不可见，考察对新细胞系的泛化 |
-| `CV_triplet_1` | 药物对-细胞组 | 对称三元组划分 |
-| `CV_drug_combination` | 药物组合 | 考察对新药物组合的泛化；单药掩码在各版本里一致，是横向对比最干净的一列 |
-
-每套 5 折，数据集 `['ONEIL', 'ALMANAC']`。
-
-## 4. 运行
-
-```powershell
-cd My_model\RAHMT-4-1
-$env:PYTHONIOENCODING="utf-8"; $env:PYTHONUTF8="1"
-& D:\python_env\torch2\python.exe Main_CV.py        # 3 CV x 5 折 x 2 数据集
-& D:\python_env\torch2\python.exe Get_result.py     # 生成 All_result.xlsx
-```
-
-落盘：`Result/RAHMT/result_<CV>/<数据集>.txt`（每个文件是 5 折均值一行）。
-
-只跑一个数据集：把 `Main_CV.py` 里的 `data_set_names` 改成 `['ONEIL']`。
-
-## 5. 可调超参数（全部在 `utils.py` 的 `parse()` 里，可直接命令行覆盖）
-
-| 参数 | 默认 | 含义 |
-|---|---|---|
-| `--factor_dim` | 100 | 因子维度 F（两分支输出、融合宽度、解码器输入 `3F+2`、单药头输入 `2F`） |
-| `--dec_dim` | 512 | 解码器第一层宽度，第二层固定为 `dec_dim // 2` |
-| `--alpha` | 0.5 | 单药辅助损失权重 |
-| `--bio_residual_scale` | 0.5 | 融合权重 `s`：`(1-s)·hyper + s·bio` |
-| `--single_drug_loss_beta` | 0.5 | 单药辅助任务 SmoothL1 的 `beta` |
-| `--nlayer` | 2 | 超图卷积层数 |
-| `--lr` / `--L2` | 1e-3 / 1e-4 | 学习率 / weight decay |
-| `--maxiters` / `--patience` | 2000 / 300 | 训练轮数 / 验证集 r 早停耐心 |
-| `--chunk` | 524288 | 分块大小（只影响显存与速度，不影响结果） |
-
-宽度参数**只有一个来源**：`parse()`。`Main_CV.py` 与 `Model_Train_Set.py` 都不再重复设定，避免"三处不一致"。
-
-## 6. 文件职责
-
-| 文件 | 职责 |
+| Package | Version |
 |---|---|
-| `RAHMT.py` | 模型：`BioEncoder` / `HyperEncoder` / `SymmetricPairDecoder` / `SingleDrugHead` / `RAHMT`（别名 `HATT`） |
-| `Model_Train_Set.py` | 一折训练：分块梯度累加、按验证集 r 早停、patience 300、返回 4 元组 |
-| `Main_CV.py` | `Experiments` 类（三套 CV） + `__main__`（固定配置 + 数据集循环） |
-| `utils.py` | 折划分、指标、分块、`parse()` |
-| `Get_result.py` | 把 `Result/` 汇总成 `All_result.xlsx` |
-
-## 7. 单变量参数分析
-
-`Main_CV.py` 内置"一次只扫一个参数"的模式：跑某个参数时，**其余超参全部保持 `parse()` 的默认值**，不构成网格。
+| torch | 2.2.1+cu118 |
+| torch-geometric | 2.2.0 |
+| deepchem | 2.8.0 |
+| rdkit | 2024.09.6 |
+| tensorly | 0.9.0 |
+| numpy | 1.23.5 |
+| pandas | 2.2.3 |
+| scikit-learn | 1.6.1 |
 
 ```bash
-python Main_CV.py --sweep                          # dry-run：打印 8 个参数的候选值与总运行数，然后退出
-python Main_CV.py --sweep bio_residual_scale       # 只扫 bio_residual_scale 的 5 个值
-python Main_CV.py                                  # 不加 --sweep：单个默认配置跑三套 CV
+conda create -n rahmt python=3.9 -y
+conda activate rahmt
+pip install torch==2.2.1 --index-url https://download.pytorch.org/whl/cu118
+pip install torch-geometric==2.2.0 deepchem==2.8.0 rdkit==2024.09.6 tensorly==0.9.0 \
+            numpy==1.23.5 pandas==2.2.3 scikit-learn==1.6.1
 ```
 
-每个取值当作一个独立"模型名"，结果落盘到：
+Optional environment variables:
 
-```
-Result/<参数>=<取值>/result_CV_cell/<数据集>.txt
-Result/<参数>=<取值>/result_CV_triplet_1/<数据集>.txt
-Result/<参数>=<取值>/result_CV_drug_combination/<数据集>.txt
-```
+| Variable | Default | Meaning |
+|---|---|---|
+| `HYPERSYNER_DEVICE` | `cuda` | device used for training and inference (e.g. `cuda:0`, `cpu`) |
+| `HYPERSYNER_CHUNK` | `524288` | number of samples per forward/backward chunk; lower it on small GPUs |
 
-每个取值跑完会打印一行汇总，便于横向比较：
+## Data
 
-```
-[汇总] bio_residual_scale=0.3 | ONEIL | CV_cell 0.2290/0.5105 | triplet 0.6333/0.7962 | comb 0.4367/0.6655
-```
+`ONEIL` (O'Neil et al.) and `ALMANAC` (Holbeck et al.) are the two large drug-combination
+screens distributed with DrugComb. Each dataset directory holds:
 
-### 扫描表（共 8 个参数、30 个取值）
+| File | Columns | Usage |
+|---|---|---|
+| `synergy_information.csv` | `drug_row, drug_col, cell_line_name, synergy_bliss` | synergy labels (symmetric drug pairs) |
+| `cell_expression.csv` | `cell_line` + gene columns | baseline gene expression of the cell lines |
+| `drug_information.csv` | `drug, smiles` | SMILES of the drugs in the dataset |
 
-| 参数 | 默认值 | 候选值 | 需新跑 |
-|---|---|---|---|
-| `bio_residual_scale` | 0.5 | 0.3 / 0.4 / 0.5 / 0.6 / 0.7 | 4 |
-| `alpha` | 0.5 | 0.1 / 0.3 / 0.5 / 0.7 / 1.0 | 4 |
-| `L2` | 1e-4 | 1e-5 / 1e-4 / 1e-3 / 1e-2 | 3 |
-| `lr` | 1e-3 | 3e-4 / 1e-3 / 3e-3 | 2 |
-| `factor_dim` | 100 | 64 / 100 / 128 | 2 |
-| `nlayer` | 2 | 1 / 2 / 3 | 2 |
-| `dec_dim` | 512 | 256 / 512 / 768 | 2 |
-| `single_drug_loss_beta` | 0.5 | 0.5 / 1.0 / 2.0 / 5.0 | 3 |
-| **合计** | | **30 个取值** | **22** |
+Shared files in `DATA/`:
 
-默认值本身不重复跑：默认配置的结果已在 `RAHMT-4-1` 里，所以实际只需 **22 次新运行**。
+| File | Columns | Usage |
+|---|---|---|
+| `single_drug_response_DrugComb.csv` | `drug, cell_line, RI` | single-drug response index, the auxiliary/anchoring label |
+| `single_drug_information_DrugComb.csv` | `drug, smiles` | SMILES for drugs that appear only in the single-drug table |
+| `cell_expression_DrugComb.csv` | `cell_line` + gene columns | expression table covering all cell lines used by both datasets |
 
-### 判据
+Preprocessing performed when the dataset object is built (`DATA/Get_data.py`):
 
-| 用途 | 用哪一列 |
-|---|---|
-| **主判据** | `CV_triplet_1` 与 `CV_drug_combination` 的 **R²**（量级 0.6 / 0.4，跑间稳定，差 0.02 就有意义） |
-| **护栏** | `CV_cell` 只要求不显著变差即可 —— 它的**跑间噪声约 ±0.04**，跨种子标准差约 0.09，不适合当主判据 |
+- drug pairs are treated as unordered (symmetric);
+- only the top-1000 high-variance genes of each dataset are kept for the expression input;
+- synergy labels are used as-is for regression; for classification
+  (`DATA/Get_data_classify.py`) they are binarised at `Bliss > 10`;
+- the single-drug response table is aligned to the drug and cell-line vocabularies of each
+  dataset, and a binary `single_drug_mask` marks the observed (drug, cell) entries.
 
-### 为什么用"单变量"而不是网格
+After binarisation at `Bliss > 10` the positive rate is about 9 % (ONEIL) and about 4 %
+(ALMANAC). The exact counts are printed when the dataset object is built, e.g.
+`[Labels] synergy >10: positives 3116/33814 (9.22%)  (single-drug RI labels remain continuous)`.
 
-- 8 个参数做成网格是 `5×5×4×3×3×3×3×4 ≈ 32,400` 组，不可行
-- 单变量是 `Σn = 30` 组，只需 22 次新运行（ONEIL 每值约 25 分钟）
-- 一次只动一个参数，差异才能归因到该参数身上；网格结果里各参数效应会互相混淆
-- 代价：抓不到交互效应。若两个参数的最优点可能互相影响（例如 `factor_dim` 与 `dec_dim`），需在拿到单变量结论后再补一轮二维交叉
+## Quick start
 
-### 执行建议
+```bash
+# 1) regression (3 CV protocols x 5 folds x 2 datasets, smoothed-L1 loss)
+python Main_CV_reg.py
 
-1. 先只跑 **ONEIL**（`data_set_names = ['ONEIL']`，已默认），用主判据筛出每个参数的候选最优点
-2. 把 `data_set_names` 改成 `['ONEIL', 'ALMANAC']` 对筛出的最优值做二次确认
-3. 种子：每个取值内部各折前都会 `set_seed_all(0)`，保证不同取值之间可比；单次结果仍有约 0.003~0.006 的跑间噪声，结论性差异建议 ≥0.02
-
-### 在 PyCharm 里直接点 Run（推荐方式）
-
-**不需要任何命令行参数**：`Main_CV.py` 顶部有两个模块级开关，点 Run 就按它们执行。
-
-```python
-# Main_CV.py 的 __main__ 最前面
-RUN_SWEEP_ALL = True     # True = 依次跑完 8 个参数的全部取值（全量扫描）
-                         # False = 只跑默认配置一次（等价于以前的单次实验）
-COOLDOWN_SEC  = 600      # 每个参数跑完休眠多少秒降温（600 = 10 分钟）
+# 2) classification (Bliss > 10, BCE loss)
+python Main_CV_classify.py
 ```
 
-| 想做的事 | 怎么做 |
-|---|---|
-| 跑全量单变量扫描（30 组，约 13.7 小时） | 保持 `RUN_SWEEP_ALL = True`，直接点 Run |
-| 只跑单个默认配置 | 改成 `RUN_SWEEP_ALL = False`，点 Run |
-| 临时改降温时间 | 改 `COOLDOWN_SEC`（单位秒，`0` = 不降温） |
-| 只扫某一个参数 | Run Configurations → Parameters 填 `--sweep bio_residual_scale` |
-| 看候选值清单不跑 | Parameters 填 `--sweep` |
+Notes:
 
-启动后会先打印一个 banner，用来一眼确认本次在跑什么：
+- Datasets and CV protocols are set at the top of the `__main__` block in `Main_CV_reg.py`
+  and `Main_CV_classify.py` (`data_set_names = ['ONEIL', 'ALMANAC']`,
+  `CV_LIST = ['CV_cell_line', 'CV_triplet', 'CV_drug_combination']`). Comment out a dataset
+  to run only one.
+- Runs are resumable: a result file that already exists and is non-empty is skipped.
+- The first run per dataset builds a cache (`DATA/<dataset>/MultiSyn_ghw_data_cache.pt`
+  for regression, `ghw_data_classify_cache.pt` for classification).
+
+## Outputs
+
+The two training entry points write one file per (protocol, dataset):
 
 ```
-============================================================
- 模式        : 全量单变量扫描（RUN_SWEEP_ALL=True）
- 参数个数    : 8        总运行组数: 30
- 参数间降温  : 600 秒（10 分钟）
- 预计总耗时  : 约 13.7 小时（30 组 × 25 min + 7 次降温）
- 数据集      : ONEIL
- 结果目录    : ./Result/<参数>=<值>/result_<CV>/<数据集>.txt
- 断点续跑    : 已存在的结果自动跳过
-============================================================
+Result/RAHMT/
+└── result_<CV>/<dataset>.txt         5-fold mean RMSE / R2 / r and single-drug RMSE / R2 / r
+
+Result_classify/RAHMT/
+└── result_<CV>/<dataset>.txt         5-fold mean AUPR / AUC / F1 and single-drug metrics
 ```
 
-### 中途停止后怎么继续
+where `<CV>` is one of `CV_cell_line`, `CV_triplet`, `CV_drug_combination` and `<dataset>`
+is `ONEIL` or `ALMANAC`.
 
-**直接再点一次 Run 就行，会自动续跑。**
+## Method summary
 
-- 每个 `(参数, 取值, CV, 数据集)` 的结果文件若**已存在且非空**，会打印 `[跳过] … 已存在` 并跳过，不再训练
-- 整组（3 套 CV）都被跳过时，连 102 MB 的数据缓存都不会加载，也不会空睡降温
-- 所以「Ctrl+F9 停掉 → 再点 Run」可以在任意时刻中断/恢复，最多损失当前这一折
+| Component | Class | Role |
+|---|---|---|
+| drug branch | `HeteroDrugEncoder` | heterogeneous molecular graph per drug: atom nodes, bond nodes, BRICS fragment nodes with pharmacophore features, reaction nodes; produces a `factor_dim`-dimensional drug factor |
+| cell-line branch | `CellEncoder` | MLP over the expression profile (top-1000 genes) |
+| hypergraph branch | `HyperEncoder` | two hypergraph convolution layers over drug-drug-cell hyperedges (one hyperedge per training sample with Bliss >= 10) |
+| fusion | `RAHMT.forward` | learnable gates `s_drug = sigmoid(b_drug)`, `s_cell = sigmoid(b_cell)`; `factor = (1 - s) * hyper + s * bio` per modality |
+| single-drug head | `SingleDrugHead` | MLP on `[drug factor, cell factor]` predicting RI; loss is L1 |
+| pair decoder | `ConcatDecoder` | MLP over `[drug_a, drug_b, cell, single_condition]` (3F + 2 inputs) with BatchNorm, LeakyReLU and dropout |
 
-### 几个注意点
+Training objective:
 
-1. **建议关闭系统睡眠**（Windows 设置 → 电源），13.7 小时里睡一次就断了；就算断了也能续跑，但会白白浪费一段降温时间。
-2. PyCharm 控制台有缓冲，代码里所有进度打印都带了 `flush=True`，进度会实时刷新。
-3. 脚本用 `redirect_stderr` 把 deepchem 在 import 期打印的几十行 `No normalization for ...` 收走了 —— 那些是无害的警告，收走只是为了让 banner 一开跑就能看到。
-4. 若在 5090 之外的小显存机器上跑，记得把 `DEFAULT_CHUNK_SIZE`（`utils.py` 顶部）调小，见该处注释的显存分档表。
+```
+loss = SmoothL1_beta(synergy, prediction) + alpha * L1(RI, prediction_RI),  beta = 10
+```
+
+where `beta = 10` matches the strong-synergy threshold `Bliss >= 10`. The single-drug head
+is shared by the auxiliary task and the response anchor: the pair decoder receives
+`[s_hat_A + s_hat_B, |s_hat_A - s_hat_B|]`, with `s_hat` the predicted (not the ground-truth)
+single-drug responses, so no label leaks into the synergy task.
+
+Decoder width: `dec_dim = dec_scale * N`, where `N` is the number of drugs with observed
+synergy labels and `dec_scale = 10`; the second decoder layer is fixed to `dec_dim // 2`.
+
+## Evaluation protocols
+
+| Protocol | Held out | Number of folds |
+|---|---|---|
+| `CV_cell_line` | cell lines | 5 |
+| `CV_triplet` | symmetric drug-pair / cell-line triplets | 5 |
+| `CV_drug_combination` | drug combinations | 5 |
+
+For early stopping, the training part of every fold is further split once into
+train / validation (90/10 of the cells for `CV_cell_line`, 80/20 of the pairs for
+`CV_drug_combination`, 80/20 of the triplets for `CV_triplet`); the validation split is
+used only to monitor Pearson r and never enters training or the reported test metrics.
+
+## Hyperparameters
+
+The values used in the paper are pinned in the `__main__` block of `Main_CV_reg.py` and
+`Main_CV_classify.py`; the remaining settings are the defaults of `utils.parse()`:
+
+| Argument | Value | Meaning |
+|---|---|---|
+| `--factor_dim` | 100 | factor dimension F of both branches, fusion width and decoder input `3F + 2` |
+| `--dec_scale` | 10 | decoder width = `dec_scale * N` (second layer `dec_dim // 2`) |
+| `--alpha` | 1.0 | weight of the single-drug auxiliary loss |
+| `--nlayer` | 2 | number of hypergraph convolution layers |
+| `--lr` | 1e-3 | Adam learning rate |
+| `--weight_decay` | 1e-5 | Adam weight decay |
+| `--maxiters` | 3000 | maximum number of training epochs |
+| `--patience` | 500 | early-stopping patience on validation Pearson r |
+| `--chunk` | 524288 | samples per chunk (memory only, does not change the result) |
+| seed | 0 | fixed in `Main_CV_reg.py` / `Main_CV_classify.py` |
+
+## Citation
+
+If you use this code, please cite the corresponding paper:
+
+```bibtex
+@article{rahmt,
+  title   = {RAHMT: Response-Anchored Hypergraph Network for Anticancer Drug Synergy Prediction},
+  author  = {Ma, Yingjun and others},
+  journal = {Under review},
+  year    = {2026}
+}
+```
+
+The entry will be updated with the journal, volume and DOI upon acceptance.
+
+## Acknowledgements
+
+The experiments use the public drug-combination data released with DrugComb. We thank the
+DrugComb team for maintaining and sharing these resources.
+
+## Contact
+
+For questions or issues, please open an issue on GitHub or contact the corresponding
+author.

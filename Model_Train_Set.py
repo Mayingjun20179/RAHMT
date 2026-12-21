@@ -159,9 +159,9 @@ def model_train(args,GHW_data, alpha,test_index,cv_name):
 
     if cv_name == 'CV_drug_combination':
         index_train, label_train, index_validation, label_validation, train_tensor = split_data_drug_combination(test_index, GHW_data)
-    elif cv_name == 'CV_cell':
+    elif cv_name == 'CV_cell_line':
         index_train, label_train, index_validation, label_validation, train_tensor = split_data_cell(test_index, GHW_data)
-    elif cv_name == 'CV_triplet_1':
+    elif cv_name == 'CV_triplet':
         index_train, label_train, index_validation, label_validation, train_tensor = split_data_triplet_symmetric(test_index, GHW_data)
     else:
         raise ValueError(f'Unsupported CV type: {cv_name}')
