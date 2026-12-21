@@ -141,31 +141,6 @@ Result_classify/RAHMT/
 where `<CV>` is one of `CV_cell_line`, `CV_triplet`, `CV_drug_combination` and `<dataset>`
 is `ONEIL` or `ALMANAC`.
 
-## Method summary
-
-| Component | Class | Role |
-|---|---|---|
-| drug branch | `HeteroDrugEncoder` | heterogeneous molecular graph per drug: atom nodes, bond nodes, BRICS fragment nodes with pharmacophore features, reaction nodes; produces a `factor_dim`-dimensional drug factor |
-| cell-line branch | `CellEncoder` | MLP over the expression profile (top-1000 genes) |
-| hypergraph branch | `HyperEncoder` | two hypergraph convolution layers over drug-drug-cell hyperedges (one hyperedge per training sample with Bliss >= 10) |
-| fusion | `RAHMT.forward` | learnable gates `s_drug = sigmoid(b_drug)`, `s_cell = sigmoid(b_cell)`; `factor = (1 - s) * hyper + s * bio` per modality |
-| single-drug head | `SingleDrugHead` | MLP on `[drug factor, cell factor]` predicting RI; loss is L1 |
-| pair decoder | `ConcatDecoder` | MLP over `[drug_a, drug_b, cell, single_condition]` (3F + 2 inputs) with BatchNorm, LeakyReLU and dropout |
-
-Training objective:
-
-```
-loss = SmoothL1_beta(synergy, prediction) + alpha * L1(RI, prediction_RI),  beta = 10
-```
-
-where `beta = 10` matches the strong-synergy threshold `Bliss >= 10`. The single-drug head
-is shared by the auxiliary task and the response anchor: the pair decoder receives
-`[s_hat_A + s_hat_B, |s_hat_A - s_hat_B|]`, with `s_hat` the predicted (not the ground-truth)
-single-drug responses, so no label leaks into the synergy task.
-
-Decoder width: `dec_dim = dec_scale * N`, where `N` is the number of drugs with observed
-synergy labels and `dec_scale = 10`; the second decoder layer is fixed to `dec_dim // 2`.
-
 ## Evaluation protocols
 
 | Protocol | Held out | Number of folds |
@@ -178,24 +153,6 @@ For early stopping, the training part of every fold is further split once into
 train / validation (90/10 of the cells for `CV_cell_line`, 80/20 of the pairs for
 `CV_drug_combination`, 80/20 of the triplets for `CV_triplet`); the validation split is
 used only to monitor Pearson r and never enters training or the reported test metrics.
-
-## Hyperparameters
-
-The values used in the paper are pinned in the `__main__` block of `Main_CV_reg.py` and
-`Main_CV_classify.py`; the remaining settings are the defaults of `utils.parse()`:
-
-| Argument | Value | Meaning |
-|---|---|---|
-| `--factor_dim` | 100 | factor dimension F of both branches, fusion width and decoder input `3F + 2` |
-| `--dec_scale` | 10 | decoder width = `dec_scale * N` (second layer `dec_dim // 2`) |
-| `--alpha` | 1.0 | weight of the single-drug auxiliary loss |
-| `--nlayer` | 2 | number of hypergraph convolution layers |
-| `--lr` | 1e-3 | Adam learning rate |
-| `--weight_decay` | 1e-5 | Adam weight decay |
-| `--maxiters` | 3000 | maximum number of training epochs |
-| `--patience` | 500 | early-stopping patience on validation Pearson r |
-| `--chunk` | 524288 | samples per chunk (memory only, does not change the result) |
-| seed | 0 | fixed in `Main_CV_reg.py` / `Main_CV_classify.py` |
 
 ## Citation
 
